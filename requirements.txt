@@ -1,0 +1,11 @@
+# Processing, integration and ML
+pyspark==4.3.0
+# Dashboard and small final results / figures
+streamlit>=1.40
+altair>=5
+pandas>=2.2
+pyarrow>=15
+matplotlib>=3.8
+# Data download (optional: only for fetching the MIMIC-III demo from Kaggle)
+kagglehub
+# Also required (not pip): a JDK 17 or 21 (see README, "Java")
