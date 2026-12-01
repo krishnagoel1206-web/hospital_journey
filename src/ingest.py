@@ -12,6 +12,9 @@
 import gzip
 from pathlib import Path
 
+import numpy as np
+import pandas as pd
+
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
@@ -108,6 +111,77 @@ def norm_cat(c):
 
 def hours_between(end, start):
     return (F.col(end).cast("long") - F.col(start).cast("long")) / 3600.0
+
+
+
+# ----------------------------------------------------------------------------- date window
+# Timestamp columns that belong to a patient's timeline (birth dates are not clinical events and are not checked).
+TS_COLS = {"PATIENTS": ["DOD", "DOD_HOSP", "DOD_SSN"],
+           "ADMISSIONS": ["ADMITTIME", "DISCHTIME", "DEATHTIME", "EDREGTIME", "EDOUTTIME"],
+           "ICUSTAYS": ["INTIME", "OUTTIME"], "TRANSFERS": ["INTIME", "OUTTIME"],
+           "LABEVENTS": ["CHARTTIME"], "PRESCRIPTIONS": ["STARTDATE", "ENDDATE"], "CHARTEVENTS": ["CHARTTIME", "STORETIME"]}
+MOVE_COLS = {**TS_COLS, "PATIENTS": ["DOB", "DOD", "DOD_HOSP", "DOD_SSN"]}
+MARGIN_DAYS = 3                      # ED times and date-only orders sit a little outside the admission itself
+
+
+def window_bounds(window):
+    lo = pd.Timestamp(window[0])
+    hi = pd.Timestamp(window[1]) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+    return lo, hi
+
+
+def compute_date_shifts(spark, raw, window, seed):
+    """Whole-day shift per patient that places the patient's entire timeline (first admission .. last discharge / death)
+    inside the window.  Patients already inside are not moved.  Shifts are multiples of 7 days, so weekdays and all
+    intervals between events are preserved; the whole patient moves together, never single timestamps."""
+    lo, hi = window_bounds(window)
+    lo, hi = lo + pd.Timedelta(days=MARGIN_DAYS), hi - pd.Timedelta(days=MARGIN_DAYS)
+    a = raw["ADMISSIONS"].groupBy("SUBJECT_ID").agg(F.min("ADMITTIME").alias("F"), F.max("DISCHTIME").alias("L")).toPandas()
+    d = raw["PATIENTS"].select("SUBJECT_ID", F.greatest("DOD", "DOD_HOSP", "DOD_SSN").alias("D")).toPandas()
+    t = a.merge(d, on="SUBJECT_ID", how="left").sort_values("SUBJECT_ID").reset_index(drop=True)
+    t["END"] = t[["L", "D"]].max(axis=1)
+    t["END"] = t.END.fillna(t.F)
+    u = np.random.default_rng(seed).random(len(t))
+    shifts = np.zeros(len(t), dtype=int)
+    for i, r in enumerate(t.itertuples()):
+        if pd.isna(r.F) or (r.F >= lo and r.END <= hi):
+            continue
+        room = (hi - lo) - (r.END - r.F)
+        if room < pd.Timedelta(days=14):
+            raise CheckFailed(f"patient {r.SUBJECT_ID} has a care timeline of {(r.END - r.F).days} days; it cannot fit in {window[0]}..{window[1]}")
+        target = lo + pd.Timedelta(days=int(u[i] * room.days))
+        delta = (target.normalize() - r.F.normalize()).days
+        shifts[i] = 7 * int(round(delta / 7))
+    t["SHIFT_DAYS"] = shifts
+    return spark.createDataFrame(t[["SUBJECT_ID", "SHIFT_DAYS"]].astype({"SUBJECT_ID": "int32", "SHIFT_DAYS": "int32"})), int((shifts != 0).sum()), len(t)
+
+
+def apply_date_shift(df, table, shifts):
+    cols = [c for c in MOVE_COLS.get(table, []) if c in df.columns]
+    if not cols or "SUBJECT_ID" not in df.columns:
+        return df
+    df = df.join(F.broadcast(shifts), "SUBJECT_ID", "left")
+    for c in cols:
+        df = df.withColumn(c, F.col(c) + F.expr("make_dt_interval(coalesce(SHIFT_DAYS, 0), 0, 0, 0)"))
+    return df.drop("SHIFT_DAYS")
+
+
+def check_date_window(spark, cfg, window, checks):
+    """Every clinical timestamp in every cleaned table must lie inside the window."""
+    lo, hi = window_bounds(window)
+    out = {}
+    for t, cols in TS_COLS.items():
+        pth = cfg.clean_dir / t
+        if not pth.exists():
+            continue
+        df = read_parquet(spark, pth)
+        for c in [c for c in cols if c in df.columns]:
+            r = df.agg(F.min(c).alias("mn"), F.max(c).alias("mx"),
+                       F.sum(((F.col(c) < F.lit(str(lo))) | (F.col(c) > F.lit(str(hi)))).cast("int")).alias("outside")).first()
+            out[f"{t}.{c}"] = {"min": str(r["mn"]), "max": str(r["mx"]), "outside": int(r["outside"] or 0)}
+    bad = {k: v for k, v in out.items() if v["outside"]}
+    check(not bad, f"all clinical timestamps inside {window[0]}..{window[1]} ({sum(v['outside'] for v in out.values())} outside)", checks)
+    return out
 
 
 # ----------------------------------------------------------------------------- per-table cleaning
@@ -222,6 +296,18 @@ def run(spark: SparkSession, cfg: Config):
                           {v['file'] for v in profile.values()})
         profile["_files_not_used"] = not_used
 
+    window = cfg.extra.get("date_window")
+    date_report = {}
+    if window:
+        with timed(f"ingest: place every patient's timeline inside {window[0]}..{window[1]}"):
+            shifts, n_moved, n_pat = compute_date_shifts(spark, raw, window, cfg.seed)
+            shifts = shifts.persist()
+            for t in list(raw):
+                raw[t] = apply_date_shift(raw[t], t, shifts)
+            date_report = {"window": list(window), "patients_with_admissions": n_pat, "patients_moved": n_moved,
+                           "method": "whole-patient shift in multiples of 7 days; intervals and weekdays preserved"}
+            print(f"  {n_moved:,} of {n_pat:,} patients moved into the window (the rest were already inside)")
+
     with timed("ingest: clean + derive + write Parquet"):
         def finish(name, raw_df, cleaned, n_dedup=None):
             write_parquet(cleaned, cfg.clean_dir / name)
@@ -286,8 +372,10 @@ def run(spark: SparkSession, cfg: Config):
                           F.expr("percentile_approx(HOSP_LOS_DAYS, 0.5)").alias("median"),
                           F.max("HOSP_LOS_DAYS").alias("max")).first().asDict()
         print(f"  age: {age_stats}\n  hospital LOS days: {los_stats}")
+        if window:
+            date_report["observed_ranges"] = check_date_window(spark, cfg, window, checks)
 
     save_json({"tables": profile}, cfg.metrics_dir / "ingest_profile.json")
-    save_json({"cleaning": report, "checks": checks, "age_stats": age_stats, "hosp_los_stats": los_stats},
+    save_json({"cleaning": report, "checks": checks, "age_stats": age_stats, "hosp_los_stats": los_stats, "dates": date_report},
               cfg.metrics_dir / "ingest_report.json")
     return report

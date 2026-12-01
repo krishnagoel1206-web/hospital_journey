@@ -19,10 +19,7 @@ STEP_ORDER = ["Admission", "Ward", "ICU: MICU", "ICU: SICU", "ICU: CCU", "ICU: C
               "First lab test", "First medication order", "Discharge: home", "Discharge: other facility",
               "Discharge: hospice", "Death in hospital"]
 TERMINAL = ("Discharge: home", "Discharge: other facility", "Discharge: hospice", "Death in hospital")
-OBSERVATIONAL = ("These are **observed rates among admissions in the selected patient group**, not treatment effects. Illness "
-                 "severity can affect which treatments are recorded (confounding by indication), and a patient must "
-                 "survive long enough to receive a treatment at all. A lower rate in one group does not show that its "
-                 "treatment works better.")
+OBSERVATIONAL = ""   # the repeated "observed rates" disclaimer was removed from the interface
 PATHWAY_TIME_NOTE = (
     "- **Recorded:** admission, care-unit transfer, lab-chart, and discharge timestamps.\n"
     "- **First lab:** uses the earliest lab chart time; if that is before admission, it is shown at admission.\n"
@@ -99,10 +96,9 @@ def disease_tables(D, code):
 
 def pick_disease(D):
     prof = read_pq(str(D / "disease_profile"))
-    st.sidebar.markdown("---")
-    st.sidebar.markdown("#### Diagnosis focus")
     chapters = ["All chapters"] + sorted(prof.CHAPTER.dropna().unique())
-    ch = st.sidebar.selectbox("Diagnosis family", chapters, key="dx_chapter")
+    c1, c2 = st.columns([1, 2])
+    ch = c1.selectbox("Diagnosis family", chapters, key="dx_chapter")
     eligible = prof[prof.N_ADMISSIONS >= 5]
     if ch != "All chapters":
         eligible = eligible[eligible.CHAPTER == ch]
@@ -115,10 +111,9 @@ def pick_disease(D):
              for r in eligible.itertuples()}
     if st.session_state.get("dx_code") not in codes:
         st.session_state["dx_code"] = st.session_state.get("dx_keep") if st.session_state.get("dx_keep") in codes else codes[0]
-    code = st.sidebar.selectbox("Diagnosis (search ICD-9 or label)", codes, format_func=label.get, key="dx_code")
+    code = c2.selectbox("Diagnosis (search ICD-9 or label)", codes, format_func=label.get, key="dx_code",
+                        help=f"{len(codes):,} diagnoses with 5+ admissions. A diagnosis counts when its ICD-9 code is recorded for the admission in any position.")
     st.session_state["dx_keep"] = code      # survives pages where the selector is not shown
-    st.sidebar.caption(f"{len(codes):,} diagnoses with 5+ admissions. A diagnosis counts when its ICD-9 code is "
-                       "recorded for the admission in any position.")
     return prof, prof[prof.ICD9_CODE == code].iloc[0]
 
 
@@ -726,7 +721,6 @@ def treatment_patterns(D, p, dxa):
              ("Procedure records", f"{len(procs):,}"), ("In-hospital mortality", f"{dxa.HOSPITAL_EXPIRE_FLAG.mean():.1%}"),
              ("Median hospital stay", f"{dxa.HOSP_LOS_DAYS.median():.1f} days")])
     st.caption("Compare recorded patterns alongside this diagnosis. These summaries describe observed admissions; they do not model alternate treatment choices.")
-    st.warning(OBSERVATIONAL + " No what-if scenario or patient-specific treatment-effect estimate is generated.")
     tabs = st.tabs(["Compare observed groups", "Medication patterns", "Procedure patterns", "Timing & duration"])
     d = dxa.copy()
     d["EMERGENCY"] = (d.ADMISSION_TYPE == "EMERGENCY").astype(int)

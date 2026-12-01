@@ -5,7 +5,7 @@ Examples
   python run_pipeline.py --data "C:/path/to/mimic-demo"     --out outputs/demo
   python run_pipeline.py --data ... --out ... --stage model          # one stage
   python run_pipeline.py --data ... --out ... --stage ingest,integrate
-Stages: ingest, integrate, journey, features, model, pathways, resources, disease, streaming, scalability
+Stages: ingest, integrate, journey, features, model, pathways, resources, disease, simulator, streaming, scalability
 ('all' runs ingest..streaming; scalability is run separately because it re-runs the pipeline
  several times.)
 """
@@ -36,6 +36,8 @@ def parse_args(argv=None):
     ap.add_argument("--scale-fracs", default="0.1,0.25,0.5,1.0")
     ap.add_argument("--scale-partitions", default="4,8,16,64,200")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--date-window", default="2000-01-01,2016-12-31",
+                    help="start,end: every patient timeline is placed inside this window (whole-patient shifts); 'off' to disable")
     return ap.parse_args(argv)
 
 
@@ -47,7 +49,8 @@ def build_config(a) -> Config:
                   driver_memory=a.driver_memory, shuffle_partitions=a.shuffle_partitions,
                   master=a.master, include_chartevents=a.include_chartevents,
                   sample_frac=a.sample_frac, seed=a.seed,
-                  extra={"stream_max_rows": a.stream_max_rows,
+                  extra={"date_window": None if a.date_window == "off" else tuple(a.date_window.split(",")),
+                         "stream_max_rows": a.stream_max_rows,
                          "scale_fracs": [float(x) for x in a.scale_fracs.split(",")],
                          "scale_partitions": [int(x) for x in a.scale_partitions.split(",")]})
 

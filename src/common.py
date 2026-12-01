@@ -108,11 +108,33 @@ def pq(path: Path) -> str:
     return str(path).replace("\\", "/")
 
 
+def clear_dir(path: Path):
+    """Delete an output folder before Spark rewrites it.
+
+    Spark's 'overwrite' mode did not remove the old part files on this Windows/OneDrive setup, so
+    every re-run appended a second copy of each table (the demo run held every row twice).
+    Removing the folder ourselves guarantees the new Parquet is the only content."""
+    import shutil
+    import time as _t
+    p = Path(path)
+    for attempt in range(5):
+        if not p.exists():
+            return
+        try:
+            shutil.rmtree(p)
+            return
+        except OSError:
+            _t.sleep(1.0 + attempt)
+    if p.exists():
+        raise RuntimeError(f"could not clear {p}; close programs that hold files in it and re-run")
+
+
 def write_parquet(df: DataFrame, path: Path, partitions: int = None, sort_cols=None):
     if partitions:
         df = df.repartition(partitions) if not sort_cols else df.repartitionByRange(partitions, *sort_cols)
     if sort_cols:
         df = df.sortWithinPartitions(*sort_cols)
+    clear_dir(path)
     df.write.mode("overwrite").parquet(pq(path))
 
 

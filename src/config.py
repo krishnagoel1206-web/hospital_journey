@@ -22,7 +22,7 @@ CORE_TABLES = ["PATIENTS", "ADMISSIONS", "ICUSTAYS", "TRANSFERS", "DIAGNOSES_ICD
 DICT_TABLES = ["D_ICD_DIAGNOSES", "D_ICD_PROCEDURES", "D_LABITEMS"]
 
 STAGES = ["ingest", "integrate", "journey", "features", "model", "pathways", "resources",
-          "disease", "streaming", "scalability"]
+          "disease", "simulator", "streaming", "scalability"]
 
 
 @dataclass
