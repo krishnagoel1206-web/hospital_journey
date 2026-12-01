@@ -4,6 +4,7 @@ Reads only the pipeline outputs (Parquet + metrics) from an outputs/<run> folder
     streamlit run dashboard/app.py
     streamlit run dashboard/app.py -- --out outputs/synthetic
 """
+import importlib.util
 import sys
 from pathlib import Path
 
@@ -11,11 +12,17 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_DASHBOARD_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(_DASHBOARD_DIR))
+_ui_spec = importlib.util.spec_from_file_location("hospital_journey_dashboard_ui", _DASHBOARD_DIR / "ui.py")
+if _ui_spec is None or _ui_spec.loader is None:
+    raise ImportError("Could not load dashboard/ui.py")
+ui = importlib.util.module_from_spec(_ui_spec)
+_ui_spec.loader.exec_module(ui)
 from ui import *  # noqa: F401,F403  (shared helpers and palette)
-import ui
 
 st.set_page_config(page_title="Hospital Intelligence", page_icon="🏥", layout="wide")
+ui.apply_theme()
 
 
 # ----------------------------------------------------------------------------- sidebar
@@ -24,24 +31,24 @@ if not available:
     st.error("No pipeline outputs found under outputs/. Run `python run_pipeline.py --data ... --out outputs/<name>` first.")
     st.stop()
 default = Path(cli_out()).name if cli_out() else ("synthetic" if "synthetic" in available else available[0])
-run = st.sidebar.selectbox("Output run", available, index=available.index(default) if default in available else 0)
+ui.render_sidebar_brand()
+run = st.sidebar.selectbox(
+    "Patient Group",
+    available,
+    index=available.index(default) if default in available else 0,
+    format_func=lambda value: ui.cohort_name(value, is_synthetic(ROOT / "outputs" / value)),
+)
 OUT = ROOT / "outputs" / run
 PQ = OUT / "parquet"
-PAGES = ["Hospital Overview", "Patient Journey", "Disease Intelligence", "Clinical Pathways", "Treatment Patterns"]
+PAGES = ["Hospital Overview", "Patient Journey", "Disease Intelligence", "Outcomes & Models", "Clinical Pathways", "Operations & Resources", "Treatment Patterns", "Methods & Reliability"]
 _goto = st.session_state.pop("_goto", None)      # drill-down from a disease page to one admission
 if _goto:
     st.session_state.update({"view": "Patient Journey", "sid": _goto[0], "hadm": _goto[1], "only_pred": False})
-view = st.sidebar.radio("Section", PAGES, key="view")
 synthetic = is_synthetic(OUT)
-st.sidebar.caption(f"Folder: outputs/{run}")
-
-st.title("AI Hospital Intelligence & Patient Journey Platform")
-if synthetic:
-    st.warning("**Synthetic data** (MIMIC-III schema, generated from the 100-patient demo). Numbers show that the "
-               "pipeline works and scales; they are **not clinical findings**.")
-else:
-    st.info("MIMIC-III demo data (100 real, de-identified patients). Small sample: treat model results as a check, "
-            "not evidence.")
+ui.render_cohort_context(run, synthetic)
+view = ui.render_navigation(PAGES)
+ui.render_shell(view, run, synthetic)
+ui.render_provenance_note(synthetic)
 
 full = read_pq(str(PQ / "features" / "features_full"))
 if full.empty:
@@ -52,12 +59,74 @@ if full.empty:
 if view == "Hospital Overview":
     icu = read_pq(str(PQ / "integrated" / "icu_level"), ["ICUSTAY_ID", "ICU_LOS_DAYS"])
     surv = full[full.HOSPITAL_EXPIRE_FLAG == 0]
-    kpi_row([("Patients", f"{full.SUBJECT_ID.nunique():,}"), ("Admissions", f"{len(full):,}"),
-             ("ICU stays", f"{len(icu):,}"), ("In-hospital mortality", f"{full.HOSPITAL_EXPIRE_FLAG.mean():.1%}"),
-             ("Median LOS (days)", f"{full.HOSP_LOS_DAYS.median():.1f}"),
-             ("30-day readmission", f"{surv.READMIT_30D.mean():.1%}")])
+    def open_workspace(page):
+        st.session_state["view"] = page
 
-    t1, t2, t3, t4, t5 = st.tabs(["Pathways", "Resources", "Mortality models", "Scalability", "Streaming"])
+    st.markdown("### Start with the signal that matters")
+    st.caption("Descriptive summaries for the selected patient group. Hover over a measure's info icon for its definition and denominator; open a workspace below to inspect records and details.")
+    overview_metrics = [
+        ("Patients", f"{full.SUBJECT_ID.nunique():,}", "Distinct patient IDs in the selected patient group."),
+        ("Admissions", f"{len(full):,}", "Hospital admissions represented in the full admission-level feature table."),
+        ("ICU stays", f"{len(icu):,}", "Recorded ICU stays; one hospital admission may include multiple ICU stays."),
+        ("In-hospital mortality", f"{full.HOSPITAL_EXPIRE_FLAG.mean():.1%}",
+         "Admissions with HOSPITAL_EXPIRE_FLAG=1 divided by all admissions in this patient group."),
+        ("Median LOS", f"{full.HOSP_LOS_DAYS.median():.1f} days",
+         "Median hospital length of stay, in days, across admissions."),
+    ]
+    for col, (label, value, definition) in zip(st.columns(len(overview_metrics)), overview_metrics):
+        col.metric(label, value, help=definition)
+    st.caption(f"Recorded 30-day readmission rate: {surv.READMIT_30D.mean():.1%} among admissions discharged alive.")
+
+    st.markdown("### Choose an exploration")
+    st.caption("Each workspace keeps its own filters and details, so you can start with a useful default rather than configure a report.")
+    route_cards = [
+        ("Patient journey", "Follow one recorded admission over time, from arrival through discharge.", "Open patient journey", "Patient Journey"),
+        ("Clinical intelligence", "Understand diagnosis patterns, labs, outcomes, and related admissions.", "Explore diagnoses", "Disease Intelligence"),
+        ("Clinical pathways", "Trace common care-unit transitions and next recorded steps.", "Explore pathways", "Clinical Pathways"),
+        ("Treatment patterns", "Compare recorded medication and procedure groups with clear observational caveats.", "Compare treatments", "Treatment Patterns"),
+    ]
+    for row, widths in ((route_cards[:2], 2), (route_cards[2:], 2)):
+        for col, (title, description, action, destination) in zip(st.columns(widths), row):
+            with col:
+                with st.container(border=True):
+                    st.markdown(f"#### {title}")
+                    st.caption(description)
+                    st.button(action, key=f"overview_{destination}", on_click=open_workspace, args=(destination,))
+
+    st.caption("More workspaces")
+    additional_routes = [
+        ("Outcome models", "Outcomes & Models", "Review model evaluation and its limitations."),
+        ("Hospital operations", "Operations & Resources", "Explore ICU demand, stays, and resource use."),
+        ("Methods & reliability", "Methods & Reliability", "Review data provenance, validation, and caveats."),
+    ]
+    for col, (label, destination, description) in zip(st.columns(len(additional_routes)), additional_routes):
+        col.button(label, key=f"overview_{destination}", on_click=open_workspace,
+                   args=(destination,), help=description)
+
+    st.markdown("### Patient group signals")
+    sig_left, sig_right = st.columns([1.05, 0.95])
+    dx = csv(OUT, "top_diagnoses").head(8)
+    if not dx.empty:
+        dx["LABEL"] = dx.ICD9_CODE.astype(str) + " · " + dx.TITLE.fillna("")
+        sig_left.altair_chart(
+            bar(dx, "N_ADMISSIONS:Q", "LABEL:N", "Most frequently recorded diagnoses",
+                tooltip=["LABEL", "N_ADMISSIONS", "MORTALITY", "MEAN_LOS_DAYS", "READMIT_30D_RATE"], height=240),
+            width="stretch",
+        )
+    paths_preview = csv(OUT, "care_unit_path_outcomes").head(6)
+    if not paths_preview.empty:
+        sig_right.altair_chart(
+            bar(paths_preview, "N_ADMISSIONS:Q", "CARE_UNIT_PATH:N", "Most common care-unit paths", height=240,
+                tooltip=["CARE_UNIT_PATH", "N_ADMISSIONS", "MORTALITY", "MEAN_LOS_DAYS"]),
+            width="stretch",
+        )
+    st.caption("Counts and outcomes are descriptive patient-group summaries. Use the dedicated workspaces for filters, definitions, and detailed records.")
+
+    st.divider()
+    st.subheader("Detailed patient-group analysis")
+    st.caption("Pathways, resource intelligence, scalability, and streaming details remain available here. Outcome-model evaluation has its own dedicated workspace.")
+
+    t1, t2, t3, t4 = st.tabs(["Pathways", "Resources", "Scalability", "Streaming"])
 
     with t1:
         c1, c2 = st.columns(2)
@@ -94,6 +163,9 @@ if view == "Hospital Overview":
             st.dataframe(px_, width="stretch", hide_index=True)
 
     with t2:
+        st.caption("For a focused operational view, use the dedicated workspace; the original detailed resource outputs remain available here for continuity.")
+        st.button("Open Operations & Resources", key="overview_open_resources", on_click=open_workspace,
+                  args=("Operations & Resources",))
         # active period (1%-99% of ICU patient-days) - the same series the forecast was trained on
         tot = read_pq(str(PQ / "analytics" / "icu_monthly_census_active"))
         if tot.empty:
@@ -139,12 +211,14 @@ if view == "Hospital Overview":
         los = csv(OUT, "los_histogram")
         if not los.empty:
             for c, kind in ((c1, "hospital"), (c2, "icu")):
-                d = los[los.KIND == kind]
-                c.altair_chart(alt.Chart(d).mark_bar(color=SERIES[0], cornerRadiusEnd=4).encode(
-                    x=alt.X("LOS_DAY_BIN:O", title="days (30 = 30+)"), y=alt.Y("N:Q", title="stays"),
-                    tooltip=["LOS_DAY_BIN", "N"]).properties(title=f"{kind.capitalize()} LOS distribution", height=240),
-                    width="stretch")
-        st.dataframe(csv(OUT, "los_by_admission_type"), width="stretch", hide_index=True)
+                chart = los_histogram_chart(los, kind, height=240)
+                if chart is not None:
+                    c.altair_chart(chart, width="stretch")
+            st.caption(LOS_HISTOGRAM_NOTE)
+        los_by_type = csv(OUT, "los_by_admission_type")
+        if not los_by_type.empty:
+            st.caption(LOS_BY_ADMISSION_TYPE_NOTE)
+            st.dataframe(label_los_by_admission_type(los_by_type), width="stretch", hide_index=True)
         c1, c2 = st.columns(2)
         flows = csv(OUT, "transfer_flows")
         if not flows.empty:
@@ -167,44 +241,9 @@ if view == "Hospital Overview":
                             width="stretch")
 
     with t3:
-        mm = read_json(str(OUT / "metrics" / "model_metrics.json"))
-        if not mm:
-            st.info("Run the 'model' stage to see model results.")
-        else:
-            sp = mm["split"]
-            st.markdown(f"Early mortality prediction from the **first 24 hours** only. Patient-level split: "
-                        f"train {sp['train']['admissions']:,} admissions ({sp['patients']['train']:,} patients), "
-                        f"test {sp['test']['admissions']:,} admissions ({sp['patients']['test']:,} patients); "
-                        f"test mortality {sp['test']['mortality']:.1%}. Class weights "
-                        f"{sp['class_weights']}. Best by ROC-AUC: **{mm['best_model']}**.")
-            comp = csv(OUT, "model_comparison")
-            st.dataframe(comp, width="stretch", hide_index=True)
-            if mm.get("grouped_cv_5fold"):
-                cv = pd.DataFrame([{"model": k, **{x: v[x] for x in ("roc_auc_mean", "roc_auc_sd", "pr_auc_mean", "pr_auc_sd")}}
-                                   for k, v in mm["grouped_cv_5fold"].items()])
-                st.markdown("**5-fold patient-grouped cross-validation** (more reliable than one small test split)")
-                st.dataframe(cv, width="stretch", hide_index=True)
-            roc = pd.concat([pd.DataFrame({"FPR": r["roc_curve"]["fpr"], "TPR": r["roc_curve"]["tpr"],
-                                           "MODEL": f"{n} (AUC {r['roc_auc']:.3f})", "M": n})
-                             for n, r in mm["results"].items()])
-            dom = [f"{n} (AUC {r['roc_auc']:.3f})" for n, r in mm["results"].items()]
-            c1, c2 = st.columns(2)
-            c1.altair_chart(alt.Chart(roc).mark_line(strokeWidth=2).encode(
-                x=alt.X("FPR:Q", title="false positive rate"), y=alt.Y("TPR:Q", title="true positive rate"),
-                color=alt.Color("MODEL:N", scale=alt.Scale(domain=dom, range=[MODEL_COLORS[n] for n in mm["results"]]),
-                                title=None, legend=alt.Legend(orient="bottom", columns=2)),
-                tooltip=["MODEL", "FPR", "TPR"]).properties(title="ROC curves (test set)", height=360),
-                width="stretch")
-            fi = read_json(str(OUT / "metrics" / "feature_importance.json"))
-            m = c2.selectbox("Feature importance for", list(fi), index=list(fi).index(mm["best_model"]))
-            d = pd.DataFrame(fi[m]["features"][:15]).assign(ABS=lambda x: x.value.abs())
-            c2.altair_chart(bar(d, "ABS:Q", "feature:N", f"Top features - {m} ({fi[m]['kind']})",
-                                tooltip=["feature", "value"], height=360), width="stretch")
-            cm = pd.DataFrame([{"model": n, **r["confusion_matrix"]} for n, r in mm["results"].items()])
-            st.markdown("**Confusion matrices (threshold 0.5 on class-weighted models)**")
-            st.dataframe(cm, width="stretch", hide_index=True)
-
-    with t4:
+        st.caption("Scalability evidence is also available with pipeline validation and provenance in Methods & Reliability.")
+        st.button("Open Methods & Reliability", key="overview_open_methods_scale", on_click=open_workspace,
+                  args=("Methods & Reliability",))
         sc = csv(OUT, "scalability_results")
         if sc.empty:
             st.info("Run `python run_pipeline.py ... --stage scalability` to produce scalability results.")
@@ -228,7 +267,10 @@ if view == "Hospital Overview":
             st.dataframe(tot.rename(columns={"seconds": "total_seconds"}), width="stretch", hide_index=True)
             st.dataframe(sc, width="stretch", hide_index=True)
 
-    with t5:
+    with t4:
+        st.caption("Streaming replay evidence is also available with pipeline validation and provenance in Methods & Reliability.")
+        st.button("Open Methods & Reliability", key="overview_open_methods_stream", on_click=open_workspace,
+                  args=("Methods & Reliability",))
         sr = read_json(str(OUT / "metrics" / "streaming_report.json"))
         if not sr:
             st.info("Run the 'streaming' stage.")
@@ -247,40 +289,65 @@ if view == "Hospital Overview":
                 st.dataframe(fin.sort_values("ABNORMAL_COUNT", ascending=False).head(20), width="stretch",
                              hide_index=True)
 
+# ============================================================================= OUTCOME MODEL
+elif view == "Outcomes & Models":
+    import model_page
+    model_page.render(OUT, PQ, full)
+
+# ============================================================================= OPERATIONS AND RESOURCES
+elif view == "Operations & Resources":
+    import resources_page
+    resources_page.render(OUT, PQ, full)
+
+# ============================================================================= METHODS AND RELIABILITY
+elif view == "Methods & Reliability":
+    import methods_page
+    methods_page.render(OUT, PQ)
+
 # ============================================================================= PATIENT VIEW
 elif view == "Patient Journey":
     preds = read_pq(str(PQ / "model" / "predictions"))
     h24 = read_pq(str(PQ / "features" / "features_24h"))
     st.sidebar.markdown("---")
-    st.session_state.setdefault("only_pred", True)
-    only_pred = st.sidebar.checkbox("Only admissions with a risk prediction", key="only_pred")
+    st.sidebar.markdown("#### Find a patient record")
+    st.session_state.setdefault("only_pred", False)
+    only_pred = st.sidebar.checkbox("Only show admissions eligible for model risk", key="only_pred")
     pool = full[full.HADM_ID.isin(preds.HADM_ID)] if (only_pred and not preds.empty) else full
     subjects = sorted(pool.SUBJECT_ID.unique())
     if st.session_state.get("sid") not in subjects:
         st.session_state.pop("sid", None)
-    sid = st.sidebar.selectbox("Patient (SUBJECT_ID)", subjects, key="sid")
+    sid = st.sidebar.selectbox("Patient ID", subjects, key="sid", help="Type an identifier to search the active patient group.")
     adms = full[full.SUBJECT_ID == sid].sort_values("ADMITTIME")
     if st.session_state.get("hadm") not in list(adms.HADM_ID):
         st.session_state.pop("hadm", None)
-    hadm = st.sidebar.selectbox("Admission (HADM_ID)", list(adms.HADM_ID), key="hadm",
+    hadm = st.sidebar.selectbox("Recorded admission", list(adms.HADM_ID), key="hadm",
                                 format_func=lambda h: f"{h} - {adms.set_index('HADM_ID').loc[h, 'ADMITTIME']:%Y-%m-%d}")
     a = adms.set_index("HADM_ID").loc[hadm]
 
-    st.subheader(f"Patient {sid} - admission {hadm}")
+    st.markdown(f"### Recorded admission {hadm}")
+    st.caption(f"Patient ID {sid} · admitted {a.ADMITTIME:%d %b %Y, %H:%M}")
     p = preds[preds.HADM_ID == hadm]
     risk = f"{p.MORTALITY_RISK.iloc[0]:.1%}" if not p.empty else "n/a"
-    kpi_row([("Age", f"{a.AGE:.0f}" if pd.notna(a.AGE) else "n/a"), ("Gender", a.GENDER),
-             ("Admission type", a.ADMISSION_TYPE), ("Predicted mortality risk (24 h)", risk),
-             ("Outcome", "died in hospital" if a.HOSPITAL_EXPIRE_FLAG == 1 else "survived"),
-             ("Hospital LOS (days)", f"{a.HOSP_LOS_DAYS:.1f}")])
+    kpi_row([("Age", f"{a.AGE:.0f}" if pd.notna(a.AGE) else "n/a"), ("Admission type", a.ADMISSION_TYPE),
+             ("Hospital stay", f"{a.HOSP_LOS_DAYS:.1f} days"), ("ICU stays", f"{a.N_ICU_STAYS:.0f}"),
+             ("Recorded outcome", "died in hospital" if a.HOSPITAL_EXPIRE_FLAG == 1 else "discharged alive")])
     if not p.empty:
-        st.caption(f"Model: {p.MODEL.iloc[0]}; this admission was in the **{p.SPLIT.iloc[0]}** set"
-                   + (" (seen in training, so its risk is optimistic)." if p.SPLIT.iloc[0] == "train" else "."))
+        split_note = (
+            "This admission was used during model fitting, so its training estimate is in-sample and may be optimistic."
+            if p.SPLIT.iloc[0] == "train"
+            else "This admission was held out from fitting, but candidate models were selected using this same test set; this is not independent final validation."
+        )
+        st.info(
+            f"**Model estimate at 24 hours: {risk} mortality risk.** This is an academic model estimate, not a diagnosis or a guaranteed outcome. "
+            "It is not a what-if estimate and does not predict how changing treatment would change this outcome. "
+            f"Model: {p.MODEL.iloc[0]}. {split_note}"
+        )
     else:
-        st.caption("No risk prediction: admission is outside the 24-hour cohort (under 18, or discharged/died within 24 h).")
+        st.caption("No model estimate: this admission is not eligible for the 24-hour prediction (under 18, or discharged/died within 24 hours).")
 
     # ------------------------------------------------------------------ data for this admission
     j = journey_for(str(PQ / "journey" / "journey_events"), int(hadm)).copy()
+    j["HOURS_SINCE_ADMIT"] = j["HOURS_SINCE_ADMIT"].astype(float)
     admit, disch = pd.Timestamp(a.ADMITTIME), pd.Timestamp(a.DISCHTIME)
     day0 = admit.normalize()
     died = a.HOSPITAL_EXPIRE_FLAG == 1
@@ -326,8 +393,37 @@ elif view == "Patient Journey":
     last_day = int(day_of(pd.Series([disch])).iloc[0])
     med_adm = rx[rx.START_DAY <= 1] if not rx.empty else rx
 
-    tabs = st.tabs(["Journey summary", "Day by day", "Medications", "Lab tests", "Diagnoses & procedures",
-                    "Care units & ICU", "Timeline & event log", "Risk features"])
+    # The primary view intentionally starts with a small set of meaningful milestones.
+    # High-volume labs and medication events remain available as optional detail below.
+    st.markdown("### Care timeline")
+    timeline_types = [t for t in EVENT_COLORS if t in set(j.EVENT_TYPE)]
+    milestone_defaults = [t for t in ["ADMISSION", "TRANSFER", "ICU_IN", "ICU_OUT", "DISCHARGE", "NEXT_ADMISSION"]
+                          if t in timeline_types]
+    with st.expander("Timeline display", expanded=False):
+        timeline_choice = st.multiselect("Include event types", timeline_types, default=milestone_defaults,
+                                         key="journey_timeline_overview")
+    timeline_events = j[j.EVENT_TYPE.isin(timeline_choice)]
+    if len(timeline_events):
+        timeline_chart = alt.Chart(timeline_events).mark_circle(size=78, opacity=0.88, stroke="#ffffff", strokeWidth=1).encode(
+            x=alt.X("HOURS_SINCE_ADMIT:Q", title="hours since admission"),
+            y=alt.Y("EVENT_TYPE:N", sort=timeline_choice, title=None),
+            color=alt.Color("EVENT_TYPE:N", scale=alt.Scale(domain=list(EVENT_COLORS), range=list(EVENT_COLORS.values())),
+                            legend=None),
+            tooltip=["EVENT_TIME:T", "EVENT_TYPE", "DETAIL", alt.Tooltip("HOURS_SINCE_ADMIT:Q", format=".1f")],
+        )
+        prediction_rule = alt.Chart(pd.DataFrame({"x": [24]})).mark_rule(strokeDash=[4, 4], color="#766A5D").encode(x="x:Q")
+        st.altair_chart((timeline_chart + prediction_rule).properties(
+            title="Key events in chronological order (dashed line = 24-hour model point)",
+            height=max(140, 44 * len(timeline_choice))), width="stretch")
+    else:
+        st.info("Choose one or more event types to display the care timeline.")
+    st.caption("Hover over a point for its recorded detail. Lab results and medication orders are available in Clinical record to keep the main timeline readable.")
+
+    tabs = st.tabs(["Admission summary", "Care over time", "Clinical record", "Full event log", "Model context"])
+    with tabs[1]:
+        care_day_tab, location_tab = st.tabs(["Day by day", "Care locations & ICU"])
+    with tabs[2]:
+        medication_tab, labs_tab, coding_tab = st.tabs(["Medications", "Lab tests", "Diagnoses & procedures"])
 
     # ------------------------------------------------------------------ 1. summary
     with tabs[0]:
@@ -377,7 +473,7 @@ elif view == "Patient Journey":
                      width="stretch", hide_index=True)
 
     # ------------------------------------------------------------------ 2. day by day
-    with tabs[1]:
+    with care_day_tab:
         stay = j[~j.EVENT_TYPE.isin(["DIAGNOSIS", "PROCEDURE", "NEXT_ADMISSION"])]
         days = list(range(int(stay.DAY.min()), last_day + 1))
         rows = []
@@ -423,7 +519,7 @@ elif view == "Patient Journey":
             c2.dataframe(dl[["EVENT_TIME", "TEST", "RESULT", "STATUS"]], width="stretch", hide_index=True, height=360)
 
     # ------------------------------------------------------------------ 3. medications
-    with tabs[2]:
+    with medication_tab:
         if rx.empty:
             st.info("No medication orders recorded for this admission.")
         else:
@@ -448,7 +544,7 @@ elif view == "Patient Journey":
                          width="stretch", hide_index=True, height=420)
 
     # ------------------------------------------------------------------ 4. labs
-    with tabs[3]:
+    with labs_tab:
         if lab.empty:
             st.info("No lab results linked to this admission.")
         else:
@@ -477,7 +573,7 @@ elif view == "Patient Journey":
             c2.dataframe(lab[["EVENT_TIME", "TEST", "RESULT", "STATUS"]], width="stretch", hide_index=True, height=420)
 
     # ------------------------------------------------------------------ 5. diagnoses & procedures
-    with tabs[4]:
+    with coding_tab:
         c1, c2 = st.columns(2)
         c1.markdown(f"**Diagnoses** ({len(dx)}, in coded priority order)")
         c1.dataframe(pd.DataFrame({"#": dx.VALUENUM.astype("Int64"), "ICD-9": dx.CODE, "Diagnosis": dx.DETAIL}),
@@ -488,7 +584,7 @@ elif view == "Patient Journey":
         st.caption("MIMIC-III stores these codes without a time; they are assigned at discharge for the whole stay.")
 
     # ------------------------------------------------------------------ 6. care units & ICU
-    with tabs[5]:
+    with location_tab:
         if tr.empty:
             st.info("No transfer records for this admission.")
         else:
@@ -506,7 +602,7 @@ elif view == "Patient Journey":
             st.dataframe(icu, width="stretch", hide_index=True)
 
     # ------------------------------------------------------------------ 7. timeline & event log
-    with tabs[6]:
+    with tabs[3]:
         types = [t for t in EVENT_COLORS if t in set(j.EVENT_TYPE)]
         chosen = st.multiselect("Event types", types, default=types)
         jj = j[j.EVENT_TYPE.isin(chosen)]
@@ -526,10 +622,10 @@ elif view == "Patient Journey":
                      hide_index=True, height=520)
 
     # ------------------------------------------------------------------ 8. risk features
-    with tabs[7]:
+    with tabs[4]:
         f = h24[h24.HADM_ID == hadm]
         if f.empty:
-            st.info("This admission is outside the 24-hour prediction cohort.")
+            st.info("This admission is not eligible for the 24-hour prediction.")
         else:
             st.markdown(f"Predicted in-hospital mortality risk 24 hours after admission: **{risk}**. "
                         "The model only sees the values below (first 24 hours).")

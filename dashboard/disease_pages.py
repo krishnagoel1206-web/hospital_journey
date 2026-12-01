@@ -12,16 +12,29 @@ import pandas as pd
 import pyarrow.dataset as ds
 import streamlit as st
 
-from ui import SERIES, bar, kpi_row, naive, read_filtered, read_pq
+from ui import SERIES, bar, cohort_provenance, kpi_row, naive, read_filtered, read_pq
 
 PAGES = ["Disease Intelligence", "Clinical Pathways", "Treatment Patterns"]
 STEP_ORDER = ["Admission", "Ward", "ICU: MICU", "ICU: SICU", "ICU: CCU", "ICU: CSRU", "ICU: TSICU", "ICU: NICU",
               "First lab test", "First medication order", "Discharge: home", "Discharge: other facility",
               "Discharge: hospice", "Death in hospital"]
 TERMINAL = ("Discharge: home", "Discharge: other facility", "Discharge: hospice", "Death in hospital")
-OBSERVATIONAL = ("These are **observed rates in historical records**, not treatment effects. Sicker patients get more "
-                 "and different treatment (confounding by indication), and a patient must survive long enough to "
-                 "receive a treatment at all. A lower rate in one group does not show that its treatment works better.")
+OBSERVATIONAL = ("These are **observed rates among admissions in the selected patient group**, not treatment effects. Illness "
+                 "severity can affect which treatments are recorded (confounding by indication), and a patient must "
+                 "survive long enough to receive a treatment at all. A lower rate in one group does not show that its "
+                 "treatment works better.")
+PATHWAY_TIME_NOTE = (
+    "- **Recorded:** admission, care-unit transfer, lab-chart, and discharge timestamps.\n"
+    "- **First lab:** uses the earliest lab chart time; if that is before admission, it is shown at admission.\n"
+    "- **Prescription start:** the source records a date, not a time. The first order is shown at midday on that date "
+    "and bounded to the admission window.\n"
+    "- **In-hospital death:** shown at discharge time, not at an exact death time.\n"
+    "- Diagnoses and procedures are omitted from pathway steps because their source records have no event timestamp."
+)
+PATHWAY_TIME_SUMMARY = (
+    "Pathway times are a mix of recorded and adjusted values: pre-admission first labs are placed at admission, "
+    "date-only prescription starts at midday, and in-hospital death at discharge time."
+)
 
 
 # ----------------------------------------------------------------------------- small statistics
@@ -87,9 +100,9 @@ def disease_tables(D, code):
 def pick_disease(D):
     prof = read_pq(str(D / "disease_profile"))
     st.sidebar.markdown("---")
-    st.sidebar.markdown("**Disease**")
+    st.sidebar.markdown("#### Diagnosis focus")
     chapters = ["All chapters"] + sorted(prof.CHAPTER.dropna().unique())
-    ch = st.sidebar.selectbox("ICD-9 chapter", chapters, key="dx_chapter")
+    ch = st.sidebar.selectbox("Diagnosis family", chapters, key="dx_chapter")
     eligible = prof[prof.N_ADMISSIONS >= 5]
     if ch != "All chapters":
         eligible = eligible[eligible.CHAPTER == ch]
@@ -102,7 +115,7 @@ def pick_disease(D):
              for r in eligible.itertuples()}
     if st.session_state.get("dx_code") not in codes:
         st.session_state["dx_code"] = st.session_state.get("dx_keep") if st.session_state.get("dx_keep") in codes else codes[0]
-    code = st.sidebar.selectbox("Diagnosis (type to search)", codes, format_func=label.get, key="dx_code")
+    code = st.sidebar.selectbox("Diagnosis (search ICD-9 or label)", codes, format_func=label.get, key="dx_code")
     st.session_state["dx_keep"] = code      # survives pages where the selector is not shown
     st.sidebar.caption(f"{len(codes):,} diagnoses with 5+ admissions. A diagnosis counts when its ICD-9 code is "
                        "recorded for the admission in any position.")
@@ -116,7 +129,7 @@ def render(view, PQ, full):
         st.stop()
     prof, p = pick_disease(D)
     code = p.ICD9_CODE
-    st.subheader(f"{code} - {p.LONG_TITLE or p.TITLE or 'no dictionary title'}")
+    st.markdown(f"### {code} · {p.LONG_TITLE or p.TITLE or 'no dictionary title'}")
     st.caption(f"ICD-9 chapter: {p.CHAPTER} · recorded in {p.N_ADMISSIONS:,} admissions of {p.N_PATIENTS:,} patients "
                f"· first-listed (primary) diagnosis in {p.N_AS_PRIMARY:,}")
     dxa = read_filtered(str(D / "dx_admission"), "ICD9_CODE", code)
@@ -133,17 +146,24 @@ def disease_intelligence(D, prof, p, dxa, full):
     code = p.ICD9_CODE
     t = disease_tables(D, code)
     base_mort, base_los = full.HOSPITAL_EXPIRE_FLAG.mean(), full.HOSP_LOS_DAYS.median()
+    st.markdown("### Diagnosis snapshot")
     kpi_row([("Admissions", f"{p.N_ADMISSIONS:,}"), ("Patients", f"{p.N_PATIENTS:,}"),
-             ("Median hospital LOS", f"{p.MEDIAN_LOS_DAYS:.1f} d"),
-             ("Median ICU LOS", f"{p.MEDIAN_ICU_LOS_DAYS:.1f} d" if pd.notna(p.MEDIAN_ICU_LOS_DAYS) else "n/a"),
-             ("In-hospital mortality", f"{p.MORTALITY:.1%}"),
-             ("30-day readmission", f"{p.READMIT_30D_RATE:.1%}" if pd.notna(p.READMIT_30D_RATE) else "n/a")])
-    st.caption(f"All admissions for comparison: mortality {base_mort:.1%}, median hospital LOS {base_los:.1f} d. "
-               f"Mortality 95% interval for this diagnosis: {pct_ci(int(p.N_DEATHS), int(p.N_ADMISSIONS))}.")
-    tabs = st.tabs(["Profile", "Medications", "Procedures", "Lab tests", "Co-recorded diagnoses",
-                    "Relationship graph", "Length of stay", "Patients & journeys"])
-
+             ("Median hospital stay", f"{p.MEDIAN_LOS_DAYS:.1f} days"),
+             ("ICU admission rate", f"{p.ICU_RATE:.1%}"), ("In-hospital mortality", f"{p.MORTALITY:.1%}")])
+    st.caption(f"Patient-group comparison: mortality {base_mort:.1%}; median hospital stay {base_los:.1f} days. "
+               f"This diagnosis's mortality 95% interval: {pct_ci(int(p.N_DEATHS), int(p.N_ADMISSIONS))}. "
+               f"Recorded 30-day readmission among discharged admissions: {p.READMIT_30D_RATE:.1%}" if pd.notna(p.READMIT_30D_RATE) else
+               f"Patient-group comparison: mortality {base_mort:.1%}; median hospital stay {base_los:.1f} days.")
+    st.caption("Start with the diagnosis profile, review its recorded clinical data, then inspect matching admissions or related patterns.")
+    tabs = st.tabs(["Diagnosis profile", "Clinical records", "Related patterns", "Matching admissions"])
     with tabs[0]:
+        profile_tab, los_tab = st.tabs(["Profile", "Length of stay"])
+    with tabs[1]:
+        medications_tab, procedures_tab, labs_tab = st.tabs(["Medications", "Procedures", "Lab tests"])
+    with tabs[2]:
+        co_diagnosis_tab, relationship_tab = st.tabs(["Co-recorded diagnoses", "Relationship graph"])
+
+    with profile_tab:
         c1, c2 = st.columns([1, 1])
         rows = [("Admissions with this diagnosis", f"{p.N_ADMISSIONS:,}"), ("Unique patients", f"{p.N_PATIENTS:,}"),
                 ("Mean age", f"{p.MEAN_AGE:.1f}"), ("Female", f"{p.SHARE_FEMALE:.1%}"),
@@ -174,7 +194,8 @@ def disease_intelligence(D, prof, p, dxa, full):
                 "admissions discharged alive. Admissions to other hospitals are not visible.\n"
                 "- MIMIC-III is historical, de-identified data from one hospital's ICU patients, with dates shifted "
                 "per patient. It is not real-time data.")
-        st.download_button("Download research summary (Markdown)", summary_md(p, t, base_mort, base_los),
+        st.download_button("Download research summary (Markdown)",
+                           summary_md(p, t, base_mort, base_los, cohort_provenance(D.parent.parent)),
                            file_name=f"disease_{code}_summary.md")
 
     def item_tab(tab, df, name_col, title, extra_cols, note):
@@ -205,60 +226,79 @@ def disease_intelligence(D, prof, p, dxa, full):
     freq_note = ("**Share** = how often it is recorded with this diagnosis. **Lift** = share here / share in all "
                  "admissions; near 1 means it is common everywhere, not tied to this diagnosis. Mortality and LOS are "
                  "observed in admissions that have both; they say nothing about effectiveness. " + OBSERVATIONAL)
-    item_tab(tabs[1], t["disease_medications"], "DRUG", "Medications", ["DRUG"],
+    item_tab(medications_tab, t["disease_medications"], "DRUG", "Medications", ["DRUG"],
              "Medications are prescription orders (PRESCRIPTIONS), not confirmed administrations. " + freq_note)
     px = t["disease_procedures"].copy()
     if not px.empty:
         px["PROCEDURE"] = px.PROC_CODE + " " + px.PROC_TITLE.fillna("(no dictionary title)")
-    item_tab(tabs[2], px, "PROCEDURE", "Procedures", ["PROC_CODE", "PROC_TITLE", "PROC_CHAPTER"],
+    item_tab(procedures_tab, px, "PROCEDURE", "Procedures", ["PROC_CODE", "PROC_TITLE", "PROC_CHAPTER"],
              "ICD-9 procedure codes with titles from D_ICD_PROCEDURES; the body-system group is the ICD-9-CM chapter "
              "of the code. Surgical / non-surgical is not classified (needs an external procedure-class file). "
              "A procedure being common here does not mean a patient with this diagnosis needs it. " + freq_note)
 
-    with tabs[3]:
-        lab = t["disease_labs"].sort_values("N_ADMISSIONS", ascending=False)
+    with labs_tab:
+        lab = t["disease_labs"].copy()
         if lab.empty:
             st.info("No lab records for this diagnosis.")
         else:
+            share_columns = ["ABNORMAL_EVENT_SHARE", "SHARE_ADM_WITH_ABNORMAL",
+                             "MORTALITY_IF_ABNORMAL", "MORTALITY_IF_NORMAL"]
+            lab[share_columns] = lab[share_columns].astype(float)
+            lab = lab.sort_values("N_ADMISSIONS", ascending=False)
+            st.caption("Lab summaries show test counts and recorded flags, not numeric result values, units, or time trends.")
             top = lab.head(15)
             c1, c2 = st.columns(2)
             c1.altair_chart(bar(top, alt.X("MEAN_TESTS_PER_ADMISSION:Q", title="mean tests per admission"), "LAB:N",
                                 "Most frequent lab tests", sort=list(top.LAB),
                                 tooltip=["LAB", "FLUID", "N_ADMISSIONS", "N_TEST_EVENTS", "MEAN_TESTS_PER_ADMISSION",
                                          "MEDIAN_TESTS_PER_ADMISSION"]), width="stretch")
-            ab = lab[lab.N_ADMISSIONS >= max(5, 0.1 * p.N_ADMISSIONS)].sort_values("SHARE_ADM_WITH_ABNORMAL", ascending=False).head(15)
-            c2.altair_chart(bar(ab, alt.X("SHARE_ADM_WITH_ABNORMAL:Q", axis=alt.Axis(format="%"),
-                                          title="admissions with at least one abnormal result"), "LAB:N",
-                                "Most often abnormal", color=SERIES[1], sort=list(ab.LAB),
-                                tooltip=["LAB", alt.Tooltip("SHARE_ADM_WITH_ABNORMAL:Q", format=".1%"),
-                                         alt.Tooltip("ABNORMAL_EVENT_SHARE:Q", format=".1%"),
-                                         alt.Tooltip("MORTALITY_IF_ABNORMAL:Q", format=".1%"),
-                                         alt.Tooltip("MORTALITY_IF_NORMAL:Q", format=".1%")]), width="stretch")
+            abnormal_min_admissions = max(5, 0.1 * p.N_ADMISSIONS)
+            ab = lab[lab.N_ADMISSIONS >= abnormal_min_admissions].sort_values(
+                "SHARE_ADM_WITH_ABNORMAL", ascending=False).head(15)
+            c2.altair_chart(bar(
+                ab,
+                alt.X("SHARE_ADM_WITH_ABNORMAL:Q", axis=alt.Axis(format=".1%"),
+                      title="share of admissions with this test flagged abnormal"),
+                "LAB:N", "Admissions with a flagged result", color=SERIES[1], sort=list(ab.LAB),
+                tooltip=["LAB",
+                         alt.Tooltip("N_ADMISSIONS:Q", format=",", title="admissions with this test"),
+                         alt.Tooltip("SHARE_ADM_WITH_ABNORMAL:Q", format=".1%",
+                                                title="admissions with a flagged result"),
+                         alt.Tooltip("ABNORMAL_EVENT_SHARE:Q", format=".1%",
+                                                title="share of test events flagged abnormal"),
+                         alt.Tooltip("MORTALITY_IF_ABNORMAL:Q", format=".1%",
+                                                title="observed mortality, flagged"),
+                         alt.Tooltip("MORTALITY_IF_NORMAL:Q", format=".1%",
+                                                title="observed mortality, no flagged result")]), width="stretch")
             st.dataframe(lab[["LAB", "FLUID", "N_ADMISSIONS", "N_PATIENTS", "N_TEST_EVENTS", "MEAN_TESTS_PER_ADMISSION",
                               "MEDIAN_TESTS_PER_ADMISSION", "N_ABNORMAL_EVENTS", "ABNORMAL_EVENT_SHARE",
                               "SHARE_ADM_WITH_ABNORMAL", "MORTALITY_IF_ABNORMAL", "MORTALITY_IF_NORMAL", "LIFT"]],
                          hide_index=True, width="stretch")
-            st.caption("'Abnormal' is the FLAG recorded by the hospital laboratory in LABEVENTS (outside that lab's "
-                       "reference range for the test). No thresholds are derived from the data here, and the flag is "
-                       "not a critical-value alert. MORTALITY_IF_ABNORMAL / _IF_NORMAL are observed rates among tested "
-                       "admissions with / without any abnormal result (blank when a group is empty).")
+            st.caption(f"The abnormal-results chart includes lab tests recorded in at least "
+                       f"{abnormal_min_admissions:.0f} admissions with this diagnosis.")
+            st.caption("Admissions with a flagged result is calculated among admissions with that test; abnormal event "
+                       "share is flagged test events divided by all test events. 'Abnormal' is the source lab's "
+                       "reference-range flag, not a derived threshold or critical-value alert. Mortality columns are "
+                       "observed hospital mortality among admissions with that lab and at least one vs no flagged "
+                       "result (blank when a group is empty); these comparisons are descriptive, not risk estimates "
+                       "or treatment effects.")
 
     sec = t["disease_secondary_dx"].copy()
     if not sec.empty:
         sec["DIAGNOSIS"] = sec.OTHER_CODE + " " + sec.OTHER_TITLE.fillna("(no dictionary title)")
-    item_tab(tabs[4], sec, "DIAGNOSIS", "Co-recorded diagnoses", ["OTHER_CODE", "OTHER_TITLE", "OTHER_CHAPTER"],
+    item_tab(co_diagnosis_tab, sec, "DIAGNOSIS", "Co-recorded diagnoses", ["OTHER_CODE", "OTHER_TITLE", "OTHER_CHAPTER"],
              "Diagnoses coded in the same admission. Codes carry no time, so this cannot tell a complication from a "
              "pre-existing condition, and co-occurrence is not causation. " + freq_note)
 
-    with tabs[5]:
+    with relationship_tab:
         relationship_graph(D, p, dxa, t)
-    with tabs[6]:
+    with los_tab:
         length_of_stay(prof, p, dxa)
-    with tabs[7]:
+    with tabs[3]:
         patients_and_journeys(D, p, dxa)
 
 
-def summary_md(p, t, base_mort, base_los):
+def summary_md(p, t, base_mort, base_los, provenance):
     def top(df, col, n=10):
         if df.empty:
             return "_none recorded_\n"
@@ -277,11 +317,12 @@ def summary_md(p, t, base_mort, base_los):
             f"- ICU: {p.ICU_RATE:.1%} of admissions; ICU LOS mean {p.MEAN_ICU_LOS_DAYS}, median {p.MEDIAN_ICU_LOS_DAYS} days\n"
             f"- In-hospital mortality: {pct_ci(int(p.N_DEATHS), int(p.N_ADMISSIONS))}; all admissions {base_mort:.1%}\n"
             f"- 30-day readmission (discharged alive): {pct_ci(int(p.N_READMIT_30D), int(p.N_DISCHARGED_ALIVE))}\n\n"
+            f"**Data provenance:** {provenance}\n\n"
             f"## Most frequent medications (orders)\n{head}{top(t['disease_medications'], 'DRUG')}\n"
             f"## Most frequent procedures\n{head}{top(px, 'P') if not px.empty else '_none recorded_'}\n"
             f"## Most frequent lab tests\n{head}{top(t['disease_labs'], 'LAB')}\n"
             f"## Most frequent co-recorded diagnoses\n{head}{top(sec, 'S') if not sec.empty else '_none recorded_'}\n"
-            "## Notes\nObserved rates in historical, de-identified records. Share = frequency; lift = share relative to "
+            "## Notes\nObserved rates in the selected patient group. Share = frequency; lift = share relative to "
             "all admissions. Neither is evidence of treatment effect. Discharge is not recovery.\n")
 
 
@@ -397,34 +438,56 @@ def length_of_stay(prof, p, dxa):
     d = dxa.copy()
     d["Outcome"] = np.where(d.HOSPITAL_EXPIRE_FLAG == 1, "Died in hospital", "Discharged alive")
     cap = float(d.HOSP_LOS_DAYS.quantile(0.99))
+    hospital_hist = d[d.HOSP_LOS_DAYS <= cap]
+    hospital_tail = int((d.HOSP_LOS_DAYS > cap).sum())
     oc = alt.Color("Outcome:N", scale=alt.Scale(domain=["Discharged alive", "Died in hospital"], range=[SERIES[0], SERIES[1]]),
                    legend=alt.Legend(orient="top", title=None))
     c1, c2 = st.columns(2)
-    c1.altair_chart(alt.Chart(d[d.HOSP_LOS_DAYS <= cap]).mark_bar(cornerRadiusEnd=3).encode(
-        x=alt.X("HOSP_LOS_DAYS:Q", bin=alt.Bin(maxbins=40), title="hospital LOS (days)"),
+    c1.altair_chart(alt.Chart(hospital_hist).mark_bar(cornerRadiusEnd=3).encode(
+        x=alt.X("HOSP_LOS_DAYS:Q", bin=alt.Bin(maxbins=40),
+                title="hospital LOS, admission to discharge or death (days)"),
         y=alt.Y("count():Q", title="admissions", stack=True), color=oc,
-        tooltip=["Outcome", alt.Tooltip("count():Q", title="admissions")])
-        .properties(title="Hospital length of stay: time to discharge or death", height=280), width="stretch")
+        tooltip=["Outcome", alt.Tooltip("count():Q", title="admissions", format=",")])
+        .properties(title=f"Hospital LOS through P99 ({cap:.1f} days)", height=280), width="stretch")
     icu = d[d.N_ICU_STAYS > 0]
     if not icu.empty:
         icap = float(icu.ICU_LOS_DAYS.quantile(0.99))
-        c2.altair_chart(alt.Chart(icu[icu.ICU_LOS_DAYS <= icap]).mark_bar(cornerRadiusEnd=3).encode(
-            x=alt.X("ICU_LOS_DAYS:Q", bin=alt.Bin(maxbins=40), title="ICU LOS (days)"),
-            y=alt.Y("count():Q", title="admissions", stack=True), color=oc,
-            tooltip=["Outcome", alt.Tooltip("count():Q", title="admissions")])
-            .properties(title="ICU length of stay", height=280), width="stretch")
-    st.caption(f"Histograms stop at the 99th percentile ({cap:.0f} days for hospital LOS); longer stays are counted in "
-               "the tables and box plots.")
+        icu_hist = icu[icu.ICU_LOS_DAYS <= icap]
+        icu_tail = int((icu.ICU_LOS_DAYS > icap).sum())
+        c2.altair_chart(alt.Chart(icu_hist).mark_bar(cornerRadiusEnd=3).encode(
+            x=alt.X("ICU_LOS_DAYS:Q", bin=alt.Bin(maxbins=40), title="total ICU days per admission"),
+            y=alt.Y("count():Q", title="admissions with an ICU stay", stack=True), color=oc,
+            tooltip=["Outcome", alt.Tooltip("count():Q", title="admissions", format=",")])
+            .properties(title=f"Total ICU LOS per admission through P99 ({icap:.1f} days)", height=280), width="stretch")
+        icu_note = (f"ICU: {len(icu_hist):,} of {len(icu):,} admissions with an ICU stay shown through P99 "
+                    f"({icap:.1f} days); {icu_tail:,} above P99 are omitted from that histogram.")
+    else:
+        c2.info("No admissions with an ICU stay for this diagnosis.")
+        icu_note = "No admissions with an ICU stay are available for this diagnosis."
+    st.caption(f"Hospital: {len(hospital_hist):,} of {len(d):,} admissions shown through P99 ({cap:.1f} days); "
+               f"{hospital_tail:,} above P99 are omitted from that histogram. {icu_note} "
+               "The summary table and box plot use uncapped LOS values.")
     by = st.radio("Box plots by", ["Outcome", "AGE_GROUP", "GENDER", "ADMISSION_TYPE"], horizontal=True, key="los_by")
     st.altair_chart(alt.Chart(d).mark_boxplot(extent=1.5, size=22, color=SERIES[0], outliers={"size": 6, "opacity": 0.3}).encode(
         x=alt.X("HOSP_LOS_DAYS:Q", title="hospital LOS (days)", scale=alt.Scale(type="symlog")),
         y=alt.Y(f"{by}:N", title=None)).properties(height=max(140, 46 * d[by].nunique()),
-                                                    title=f"Hospital LOS by {by.replace('_', ' ').lower()} (log-like axis)"),
+                                                    title=f"Hospital LOS by {by.replace('_', ' ').lower()} (all admissions; symlog axis)"),
         width="stretch")
     g = d.groupby(by, observed=True).agg(admissions=("HADM_ID", "size"), mean_los=("HOSP_LOS_DAYS", "mean"),
                                          median_los=("HOSP_LOS_DAYS", "median"), mean_icu_los=("ICU_LOS_DAYS", "mean"),
                                          mortality=("HOSPITAL_EXPIRE_FLAG", "mean")).round(3).reset_index()
+    g = g.rename(columns={
+        by: by.replace("_", " ").title(),
+        "admissions": "Admissions",
+        "mean_los": "Mean hospital LOS (days)",
+        "median_los": "Median hospital LOS (days)",
+        "mean_icu_los": "Mean total ICU days per admission",
+        "mortality": "In-hospital mortality",
+    })
     st.dataframe(g, hide_index=True, width="stretch")
+    st.caption("The box shows the median and interquartile range; whiskers extend 1.5 IQR, and outlying admissions "
+               "remain visible as points. The symlog axis compresses the long-stay tail for readability; no values "
+               "are capped in the box plot or group summaries.")
     peers = prof[(prof.CHAPTER == p.CHAPTER) & (prof.N_ADMISSIONS >= max(5, 0.01 * prof.N_ADMISSIONS.max()))] \
         .sort_values("N_ADMISSIONS", ascending=False).head(15).copy()
     if p.ICD9_CODE not in set(peers.ICD9_CODE):
@@ -447,7 +510,8 @@ def length_of_stay(prof, p, dxa):
 
 # ----------------------------------------------------------------------------- patients and journeys
 def patients_and_journeys(D, p, dxa):
-    st.markdown("Admissions with this diagnosis. Filter, compare journeys, or open one in **Patient Journey**.")
+    st.markdown("#### Matching admissions")
+    st.caption(f"Admissions where ICD-9 {p.ICD9_CODE} is recorded in any diagnosis position. Filter the list, compare journeys, or open one in **Patient Journey**.")
     c1, c2, c3, c4 = st.columns(4)
     ages = c1.multiselect("Age group", sorted(dxa.AGE_GROUP.unique()), key="pj_age")
     gender = c2.multiselect("Gender", sorted(dxa.GENDER.dropna().unique()), key="pj_gender")
@@ -463,8 +527,9 @@ def patients_and_journeys(D, p, dxa):
     if primary:
         d = d[d.IS_PRIMARY == 1]
     d = d.sort_values("ADMITTIME")
-    st.caption(f"{len(d):,} admissions of {d.SUBJECT_ID.nunique():,} patients match. Identifiers are MIMIC-III's "
-               "de-identified IDs; dates are shifted.")
+    st.caption(f"{len(d):,} admissions of {d.SUBJECT_ID.nunique():,} patients match. IDs are local to this patient group and intended only for linking records within this output.")
+    if len(d) > 2000:
+        st.caption("The table and admission picker show the first 2,000 matching admissions in admission-date order. Use filters to narrow the results.")
     show = d[["SUBJECT_ID", "HADM_ID", "ADMITTIME", "AGE", "GENDER", "ADMISSION_TYPE", "IS_PRIMARY", "N_DIAGNOSES",
               "HOSP_LOS_DAYS", "ICU_LOS_DAYS", "HOSPITAL_EXPIRE_FLAG", "READMIT_30D", "DISCHARGE_LOCATION"]]
     st.dataframe(show.head(2000), hide_index=True, width="stretch", height=260)
@@ -516,6 +581,7 @@ def patients_and_journeys(D, p, dxa):
                          shape=alt.Shape("STEP:N", sort=used, legend=None),
                          tooltip=["Admission", "STEP", "STEP_TIME", alt.Tooltip("DAYS:Q", format=".2f")]))
                     .properties(height=70 + 46 * len(pick), title="Pathway steps over time"), width="stretch")
+    st.caption(PATHWAY_TIME_SUMMARY)
 
     def common_and_unique(df, col, title):
         per = {h: set(df[col][df.HADM_ID == h]) for h in pick}
@@ -542,10 +608,14 @@ def clinical_pathways(D, p, dxa):
         return
     for c in ("MEAN_HOURS", "MEDIAN_HOURS", "SHARE_OF_DISEASE_ADMISSIONS"):
         tr[c] = tr[c].astype(float)
-    st.info("Pathway steps: admission, each move to a new care unit (ward or a named ICU), first lab test, first "
-            "medication order, and discharge or death. Diagnoses and procedures are **not** steps because MIMIC-III "
-            "records no time for them. Medication orders have a start date only and are placed at midday of that date.")
-    tabs = st.tabs(["Pathway flow", "Common pathways and outcomes", "Next step"])
+    top_share = pw.SHARE.iloc[0] if not pw.empty else float("nan")
+    kpi_row([("Diagnosis admissions", f"{p.N_ADMISSIONS:,}"), ("Recorded pathways", f"{len(pw):,}"),
+             ("Most common pathway", f"{top_share:.1%}" if pd.notna(top_share) else "n/a"),
+             ("In-hospital mortality", f"{p.MORTALITY:.1%}"), ("Median hospital stay", f"{p.MEDIAN_LOS_DAYS:.1f} days")])
+    st.caption("Read pathways as recorded care sequences, not prescriptive care plans. Start with the flow, then inspect common routes or what followed a selected step.")
+    with st.expander("Recorded and inferred pathway times", expanded=True):
+        st.markdown(PATHWAY_TIME_NOTE)
+    tabs = st.tabs(["Explore the flow", "Common routes & outcomes", "What happened next"])
 
     with tabs[0]:
         c1, c2 = st.columns(2)
@@ -651,8 +721,13 @@ def treatment_patterns(D, p, dxa):
     drugs = by_hadm(str(D / "admission_drugs"), hadms, ["HADM_ID", "DRUG", "FIRST_DAY", "ORDER_DAYS"])
     procs = by_hadm(str(D / "admission_procedures"), hadms, ["HADM_ID", "PROC_CODE", "PROC_TITLE"])
     procs["PROC"] = procs.PROC_CODE + " " + procs.PROC_TITLE.fillna("")
-    st.warning(OBSERVATIONAL)
-    tabs = st.tabs(["Compare treatment groups", "Medication combinations", "Procedure combinations", "Timing and duration"])
+    st.markdown("### Observed treatment patterns")
+    kpi_row([("Admissions", f"{len(dxa):,}"), ("Medication orders", f"{len(drugs):,}"),
+             ("Procedure records", f"{len(procs):,}"), ("In-hospital mortality", f"{dxa.HOSPITAL_EXPIRE_FLAG.mean():.1%}"),
+             ("Median hospital stay", f"{dxa.HOSP_LOS_DAYS.median():.1f} days")])
+    st.caption("Compare recorded patterns alongside this diagnosis. These summaries describe observed admissions; they do not model alternate treatment choices.")
+    st.warning(OBSERVATIONAL + " No what-if scenario or patient-specific treatment-effect estimate is generated.")
+    tabs = st.tabs(["Compare observed groups", "Medication patterns", "Procedure patterns", "Timing & duration"])
     d = dxa.copy()
     d["EMERGENCY"] = (d.ADMISSION_TYPE == "EMERGENCY").astype(int)
     d["ALIVE"] = 1 - d.HOSPITAL_EXPIRE_FLAG
@@ -660,17 +735,24 @@ def treatment_patterns(D, p, dxa):
     with tabs[0]:
         kind = st.radio("Define groups by", ["Medication", "Procedure"], horizontal=True, key="tp_kind")
         src, col = (drugs, "DRUG") if kind == "Medication" else (procs, "PROC")
+        record_label = "medication orders" if kind == "Medication" else "procedure records"
         freq = src.groupby(col).HADM_ID.nunique().sort_values(ascending=False)
         opts = list(freq.index[:150])
         if not opts:
             st.info(f"No {kind.lower()} records for this diagnosis.")
         else:
-            fmt = lambda x: f"{x} ({freq[x]:,} adm., {freq[x] / len(d):.0%})"
+            fmt = lambda x: f"{x} ({freq[x]:,} admissions; {freq[x] / len(d):.0%})"
             mid = next((o for o in opts if 0.2 <= freq[o] / len(d) <= 0.8), opts[0])
             c1, c2 = st.columns(2)
-            a_items = c1.multiselect("Group A received all of", opts, default=[mid], format_func=fmt, key=f"tp_a_{code}_{kind}")
-            b_items = c2.multiselect("Group B received all of (empty = everyone not in A)", opts, format_func=fmt,
+            a_items = c1.multiselect("Group A — has all selected records", opts, default=[mid], format_func=fmt,
+                                     key=f"tp_a_{code}_{kind}")
+            b_items = c2.multiselect("Group B — has all selected records", opts, format_func=fmt,
+                                     help="Leave empty to compare Group A with every admission not in A.",
                                      key=f"tp_b_{code}_{kind}")
+            st.caption(f"Groups use recorded {record_label} per admission. A contains admissions with all selected A "
+                       f"items; B contains admissions with all selected B items but excludes A, or everyone not in A "
+                       f"when blank. Admissions in neither group are omitted. Presence does not encode timing, dose, "
+                       "or indication, and a medication order does not confirm administration.")
 
             def having(items):
                 s = None
@@ -693,17 +775,21 @@ def treatment_patterns(D, p, dxa):
                     icu = x[x.N_ICU_STAYS > 0]
                     rows.append({"Group": name[k][:70], "Admissions": len(x), "Patients": x.SUBJECT_ID.nunique(),
                                  "In-hospital mortality (95% CI)": pct_ci(int(x.HOSPITAL_EXPIRE_FLAG.sum()), len(x)),
-                                 "30-day readmission (95% CI)": pct_ci(int(alive.READMIT_30D.sum()), len(alive)),
+                                 "30-day readmission among discharged alive (95% CI)": pct_ci(int(alive.READMIT_30D.sum()), len(alive)),
                                  "Median hospital LOS (d)": round(x.HOSP_LOS_DAYS.median(), 1) if len(x) else None,
-                                 "Median ICU LOS (d)": round(icu.ICU_LOS_DAYS.median(), 1) if len(icu) else None,
-                                 "Mean age": round(x.AGE.mean(), 1) if len(x) else None,
-                                 "Female": f"{(x.GENDER == 'F').mean():.0%}" if len(x) else None,
-                                 "Emergency admission": f"{x.EMERGENCY.mean():.0%}" if len(x) else None,
+                                 "Median total ICU days per admission with ICU stay": round(icu.ICU_LOS_DAYS.median(), 1) if len(icu) else None,
+                                 "Mean age at admission": round(x.AGE.mean(), 1) if len(x) else None,
+                                 "Female admissions": f"{(x.GENDER == 'F').mean():.0%}" if len(x) else None,
+                                 "Emergency admissions": f"{x.EMERGENCY.mean():.0%}" if len(x) else None,
                                  "Mean diagnoses per admission": round(x.N_DIAGNOSES.mean(), 1) if len(x) else None})
                 st.dataframe(pd.DataFrame(rows).set_index("Group").T.astype(str), width="stretch")
+                st.caption("Mortality uses all admissions in each group; 30-day readmission uses discharged-alive "
+                           "admissions; median total ICU LOS uses admissions with an ICU stay. Outcome proportions "
+                           "include 95% Wilson score intervals.")
                 na, nb = (g.GROUP == "A").sum(), (g.GROUP == "B").sum()
                 if min(na, nb) < 10:
-                    st.info("A group has fewer than 10 admissions: too few to compare.")
+                    st.info("A group has fewer than 10 admissions. The group summary remains available, but the "
+                            "odds-ratio, risk-difference, and LOS comparison plot are withheld.")
                 else:
                     g["EXPOSED"] = (g.GROUP == "A").astype(int)
                     a_ = int(((g.EXPOSED == 1) & (g.HOSPITAL_EXPIRE_FLAG == 1)).sum())
@@ -714,24 +800,31 @@ def treatment_patterns(D, p, dxa):
                     g["NDX_BAND"] = pd.cut(g.N_DIAGNOSES, [0, 8, 14, 1000], labels=["<=8 dx", "9-14 dx", "15+ dx"])
                     mh = mantel_haenszel(g, "EXPOSED", "HOSPITAL_EXPIRE_FLAG", ["AGE_GROUP", "ADMISSION_TYPE", "NDX_BAND"])
                     f3 = lambda r: "not estimable (a cell is zero)" if r is None else f"{r[0]:.2f} (95% CI {r[1]:.2f}-{r[2]:.2f})"
-                    st.markdown(f"**Mortality odds ratio, A vs B**  \n- Crude: {f3(crude)}  \n- Adjusted for age group, "
-                                f"admission type and number of diagnoses (Mantel-Haenszel"
-                                f"{', ' + str(mh[3]) + ' strata' if mh else ''}): {f3(mh)}")
+                    st.markdown("#### Observed mortality association (A vs B)")
+                    st.markdown(f"**Crude odds ratio:** {f3(crude)}  \n- **Mantel–Haenszel odds ratio**, stratified "
+                                f"by age group, admission type and diagnosis-count band"
+                                f"{' (' + str(mh[3]) + ' strata)' if mh else ''}: {f3(mh)}")
                     rd = a_ / (a_ + b_) - c_ / (c_ + d_)
                     se = math.sqrt(a_ * b_ / (a_ + b_) ** 3 + c_ * d_ / (c_ + d_) ** 3)
-                    st.markdown(f"**Mortality difference, A minus B**: {rd:+.1%} (95% CI {rd - 1.96 * se:+.1%} to {rd + 1.96 * se:+.1%})")
-                    st.caption("An odds ratio above 1 means death was recorded more often in group A. If the adjusted "
-                               "value moves towards 1, part of the crude difference came from the groups' different "
-                               "age, admission type or number of diagnoses. Adjustment covers only these three "
-                               "variables: severity of illness, timing of treatment and the reason it was given are "
-                               "not accounted for, so this is still **not** an estimate of treatment effect.")
+                    st.markdown(f"**Observed mortality difference (A minus B):** {rd * 100:+.1f} percentage points "
+                                f"(approx. 95% Wald CI {rd * 100 - 1.96 * se * 100:+.1f} to "
+                                f"{rd * 100 + 1.96 * se * 100:+.1f} percentage points)")
+                    st.caption("An odds ratio above 1 means higher odds of recorded in-hospital death in A, not a "
+                               "probability ratio. The stratified estimate accounts only for age group, admission "
+                               "type and diagnosis-count band; it does not account for illness severity, treatment "
+                               "indication or timing, or other confounders. Neither statistic estimates what would "
+                               "happen if a patient received a different treatment. The risk-difference Wald interval "
+                               "is approximate and can be imprecise for small groups or rates near 0% or 100%.")
                     los = g.copy()
                     los["Group"] = los.GROUP.map({"A": "A", "B": "B"})
                     st.altair_chart(alt.Chart(los).mark_boxplot(extent=1.5, size=24, outliers={"size": 6, "opacity": 0.3}).encode(
                         x=alt.X("HOSP_LOS_DAYS:Q", title="hospital LOS (days)", scale=alt.Scale(type="symlog")),
                         y=alt.Y("Group:N", title=None),
                         color=alt.Color("Group:N", scale=alt.Scale(domain=["A", "B"], range=[SERIES[0], SERIES[1]]), legend=None))
-                        .properties(height=150, title="Hospital LOS by group"), width="stretch")
+                        .properties(height=150, title="Observed hospital LOS in A/B groups"), width="stretch")
+                    st.caption("The box shows the median and interquartile range; whiskers extend 1.5 IQR, with outlying "
+                               "admissions shown as points. The symmetric-log axis compresses the long-stay tail for "
+                               "readability; LOS values are not capped.")
 
     def combos(tab, src, col, label):
         with tab:

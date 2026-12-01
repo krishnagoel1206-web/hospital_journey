@@ -244,7 +244,10 @@ def plot(spark, cfg, monthly, holdout, future, out, hour_rows, flows, top_drugs)
     for ax, kind in zip(axes, ("hospital", "icu")):
         rows = [r for r in out["los_histogram"] if r["KIND"] == kind]
         ax.bar([r["LOS_DAY_BIN"] for r in rows], [r["N"] for r in rows], width=1.0, **bar_kwargs())
-        ax.set(xlabel="length of stay (days, 30 = 30+)", ylabel="stays", title=f"{kind.capitalize()} LOS ({s})")
+        ax.set_xticks([0, 5, 10, 15, 20, 25, 30], ["0", "5", "10", "15", "20", "25", "30+"])
+        ax.set(xlabel="whole-day bin (30+ = 30 days or longer)",
+               ylabel="admissions" if kind == "hospital" else "ICU stays",
+               title=f"{kind.capitalize()} LOS ({s})")
     save(fig, cfg.figures_dir / "los_distributions.png")
 
     # transfer flow matrix
